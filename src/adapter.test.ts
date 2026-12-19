@@ -1938,6 +1938,171 @@ describe('DeepSeek Harness ACP adapter', () => {
     expect(saveImages).toHaveBeenCalledTimes(1);
   });
 
+  it('propagates endpoint-discovered image modalities so custom gateways advertise and admit image prompts per model', async () => {
+    vi.stubEnv('DEEPSEEK_BASE_URL', 'http://127.0.0.1:3425/v1');
+    vi.stubEnv('DEEPSEEK_API_KEY', 'magpie-lody');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              object: 'list',
+              data: [
+                { id: 'vendor/vision-model', modalities: { input: ['text', 'image'] } },
+                { id: 'vendor/text-model', modalities: { input: ['text'] } },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+      )
+    );
+
+    const attachmentRef = {
+      attachmentId: `sha256:${'b'.repeat(64)}`,
+      mediaType: 'image/png' as const,
+      bytes: 3,
+      width: 1,
+      height: 1,
+    };
+    const saveImages = vi.fn(async () => [attachmentRef]);
+    const attachments = {
+      imageLimits: { mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] },
+      saveImages,
+      readImage: vi.fn(async () => ({ data: Uint8Array.of(1, 2, 3), ref: attachmentRef })),
+    };
+    const queuedMessages: Array<{ role: string; content: unknown[] }> = [];
+    const llm = {
+      listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+      listModels: vi.fn(async () => []),
+      resolveModelInfo: vi.fn(async (provider: string, modelId: string) => ({
+        provider,
+        id: modelId,
+        name: modelId,
+        // Harness falls back to text-only metadata for custom-endpoint model IDs.
+        inputModalities: ['text'],
+      })),
+    };
+
+    const streams = connectedStreams();
+    const disposers: Array<() => Promise<void>> = [];
+    const globalListeners = new Map<string, Listener>();
+    const agents = new Map<string, ReturnType<Parameters<typeof apply>[0]['agents']['get']>>();
+    const context: Parameters<typeof apply>[0] = {
+      agents: {
+        async create(options) {
+          const agentContext: Parameters<typeof options.setup>[0] = {
+            get: () => undefined,
+            on: () => () => undefined,
+            plugin: () => ({ await: () => Promise.resolve() }),
+            loader: {
+              import: () => Promise.resolve({}),
+              unwrapExports: (exports) => exports,
+            },
+          };
+          await options.setup(agentContext);
+          const session = {
+            id: options.sessionId,
+            header: { id: options.sessionId },
+            append: vi.fn(),
+            snapshotEvents: () => [],
+          };
+          const agent = {
+            id: options.sessionId,
+            ctx: agentContext,
+            session,
+            followup(message: { role: string; content: unknown[] }) {
+              queuedMessages.push(message);
+              globalListeners.get('agent/turn-end')?.({
+                agent,
+                reason: { kind: 'completed' },
+              });
+            },
+            cancel: vi.fn(),
+            whenIdle: () => Promise.resolve(),
+          };
+          agents.set(options.sessionId, agent);
+          return { agent, dispose: () => Promise.resolve() };
+        },
+        get: (sessionId) => agents.get(sessionId),
+      },
+      permissionPresets: {
+        names: ['workspace-write'],
+        defaultPreset: 'workspace-write',
+        current: () => 'workspace-write',
+        optionOf: permissionOption,
+        set: vi.fn(),
+      },
+      agentPresets: {
+        defaultId: 'standard',
+        list: async () => [{ id: 'standard' }],
+        mount: async (_agentContext, id = 'standard') => ({ id }),
+        select: async (_agent, id) => id,
+      },
+      logger: { warn: vi.fn() },
+      on<TArgs extends unknown[]>(
+        event: string,
+        listener: (...args: TArgs) => unknown
+      ): () => void {
+        globalListeners.set(event, listener as Listener);
+        return () => globalListeners.delete(event);
+      },
+      get: (service) => {
+        if (service === 'attachments') return attachments;
+        if (service === 'llm') return llm;
+        return testHarnessService(service);
+      },
+      effect: (register) => {
+        disposers.push(register());
+      },
+    };
+
+    apply(context, { stream: streams.agent });
+    const client = new ClientSideConnection(
+      () => ({
+        requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
+        sessionUpdate: async () => {},
+      }),
+      streams.client
+    );
+    try {
+      const initialized = await client.initialize({
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      expect(initialized.agentCapabilities.promptCapabilities.image).toBe(true);
+
+      const session = await client.newSession({ cwd: process.cwd(), mcpServers: [] });
+      await client.prompt({
+        sessionId: session.sessionId,
+        prompt: [
+          { type: 'text', text: 'Describe this image' },
+          { type: 'image', data: 'AQID', mimeType: 'image/png' },
+        ],
+      });
+      expect(saveImages).toHaveBeenCalledTimes(1);
+      expect(queuedMessages[0]?.content).toEqual([
+        { type: 'text', text: 'Describe this image' },
+        { type: 'image', attachment: attachmentRef },
+      ]);
+
+      await client.setSessionConfigOption({
+        sessionId: session.sessionId,
+        configId: 'model',
+        value: acpModelId('deepseek-official', 'vendor/text-model'),
+      });
+      await expect(
+        client.prompt({
+          sessionId: session.sessionId,
+          prompt: [{ type: 'image', data: 'AQID', mimeType: 'image/png' }],
+        })
+      ).rejects.toMatchObject({ code: -32602 });
+      expect(saveImages).toHaveBeenCalledTimes(1);
+    } finally {
+      await Promise.all(disposers.map((dispose) => dispose()));
+    }
+  });
+
   async function streamingHarness(
     onUpdate: (notification: { sessionId: string; update: Record<string, unknown> }) => void,
     lookup: (name: string, scope: unknown) => unknown = () => undefined,

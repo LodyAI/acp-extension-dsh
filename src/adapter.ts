@@ -437,6 +437,7 @@ type SessionRecord = {
 type HarnessModelCatalog = {
   models: HarnessResolvedModel[];
   initialSelection: ModelSelection;
+  discoveredInputModalities: ReadonlyMap<string, readonly string[]>;
 };
 
 type NewSessionResponseWithModels = NewSessionResponse & {
@@ -511,6 +512,42 @@ function resolveAdapterConfig(config: DeepSeekAcpAdapterConfig | undefined): Res
   };
 }
 
+function discoveredModelKey(provider: string, modelId: string): string {
+  return `${provider}\0${modelId}`;
+}
+
+function parseEndpointInputModalities(entry: object): readonly string[] | undefined {
+  if (!('modalities' in entry)) return undefined;
+  const modalities = (entry as { modalities?: unknown }).modalities;
+  if (typeof modalities !== 'object' || modalities === null || Array.isArray(modalities))
+    return undefined;
+  if (!('input' in modalities) || !Array.isArray(modalities.input)) return undefined;
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of modalities.input) {
+    if (typeof item !== 'string') continue;
+    const normalized = item.trim();
+    if (!normalized || normalized.length > 64 || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+    if (result.length >= 32) break;
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function mergeEndpointInputModalities(
+  model: HarnessResolvedModel,
+  discovered?: ReadonlyMap<string, readonly string[]>
+): HarnessResolvedModel {
+  const endpointModalities = discovered?.get(discoveredModelKey(model.provider, model.id));
+  if (!endpointModalities?.includes('image') || model.inputModalities?.includes('image')) {
+    return model;
+  }
+  const merged = new Set(model.inputModalities ?? ['text']);
+  merged.add('image');
+  return { ...model, inputModalities: [...merged] };
+}
+
 async function loadHarnessModels(
   llm: HarnessLlmCatalog,
   defaultProvider: string,
@@ -522,12 +559,14 @@ async function loadHarnessModels(
     throw new Error(`configured provider ${JSON.stringify(defaultProvider)} is unavailable`);
   }
   const identities: ModelSelection[] = [];
+  const discoveredInputModalities = new Map<string, readonly string[]>();
   for (const { id: provider } of providers) {
     const listed =
       endpoint && provider === defaultProvider
-        ? (await discoverDeepSeekModelIds(endpoint.baseUrl, endpoint.apiKey)).map((id) => ({
+        ? (await discoverDeepSeekModels(endpoint.baseUrl, endpoint.apiKey)).map((entry) => ({
             provider,
-            id,
+            id: entry.id,
+            ...(entry.inputModalities ? { inputModalities: entry.inputModalities } : {}),
           }))
         : await llm.listModels(provider);
     const ids = new Set<string>();
@@ -539,6 +578,12 @@ async function loadHarnessModels(
         );
       }
       ids.add(model.id);
+      if (endpoint && provider === defaultProvider && model.inputModalities?.length) {
+        discoveredInputModalities.set(
+          discoveredModelKey(provider, model.id),
+          model.inputModalities
+        );
+      }
       identities.push({ provider, model: model.id });
     }
     if (endpoint && provider === defaultProvider && ids.size === 0) {
@@ -556,9 +601,12 @@ async function loadHarnessModels(
   if (!initialSelection) throw new Error('the endpoint returned no usable models');
   return {
     models: await Promise.all(
-      identities.map(({ provider, model }) => resolveHarnessModel(llm, provider, model))
+      identities.map(({ provider, model }) =>
+        resolveHarnessModel(llm, provider, model, undefined, discoveredInputModalities)
+      )
     ),
     initialSelection,
+    discoveredInputModalities,
   };
 }
 
@@ -623,7 +671,10 @@ async function readLimitedResponse(response: Response): Promise<string> {
   return text + decoder.decode();
 }
 
-async function discoverDeepSeekModelIds(baseUrl: string, apiKey?: string): Promise<string[]> {
+async function discoverDeepSeekModels(
+  baseUrl: string,
+  apiKey?: string
+): Promise<Array<{ id: string; inputModalities?: readonly string[] }>> {
   const headers = new Headers({ accept: 'application/json' });
   if (apiKey) headers.set('authorization', `Bearer ${apiKey}`);
   let response: Response;
@@ -659,23 +710,25 @@ async function discoverDeepSeekModelIds(baseUrl: string, apiKey?: string): Promi
   ) {
     throw new Error('model discovery returned an invalid OpenAI-compatible response');
   }
-  const ids: string[] = [];
+  const discovered: Array<{ id: string; inputModalities?: readonly string[] }> = [];
   const seen = new Set<string>();
   for (const entry of body.data) {
     if (typeof entry !== 'object' || entry === null || !('id' in entry)) continue;
     const id = typeof entry.id === 'string' ? entry.id.trim() : '';
     if (!id || id.length > MODEL_ID_MAX_LENGTH || seen.has(id)) continue;
     seen.add(id);
-    ids.push(id);
+    const inputModalities = parseEndpointInputModalities(entry);
+    discovered.push(inputModalities ? { id, inputModalities } : { id });
   }
-  return ids;
+  return discovered;
 }
 
 async function resolveHarnessModel(
   llm: HarnessLlmCatalog,
   provider: string,
   modelId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  discoveredInputModalities?: ReadonlyMap<string, readonly string[]>
 ): Promise<HarnessResolvedModel> {
   if (!modelId.trim()) throw invalidParams('model id must not be empty');
   const model = await llm.resolveModelInfo(provider, modelId, signal);
@@ -684,7 +737,7 @@ async function resolveHarnessModel(
       `acp-extension-dsh: invalid exact model metadata for ${JSON.stringify(provider)} / ${JSON.stringify(modelId)}`
     );
   }
-  return model;
+  return mergeEndpointInputModalities(model, discoveredInputModalities);
 }
 
 async function loadMcpClientPlugin(agentContext: HarnessAgentContext): Promise<HarnessPlugin> {
@@ -1027,7 +1080,8 @@ async function admitAcpPrompt(
   selection: ModelSelection,
   attachments: HarnessAttachmentStore | undefined,
   imagePromptEnabled: boolean,
-  signal: AbortSignal
+  signal: AbortSignal,
+  discoveredInputModalities?: ReadonlyMap<string, readonly string[]>
 ): Promise<Array<HarnessTextBlock | HarnessImageBlock>> {
   const images: Array<{ data: Uint8Array; mediaType: HarnessImageMediaType }> = [];
   for (const block of prompt) {
@@ -1056,7 +1110,13 @@ async function admitAcpPrompt(
     signal.throwIfAborted();
     let model: HarnessResolvedModel;
     try {
-      model = await resolveHarnessModel(llm, selection.provider, selection.model, signal);
+      model = await resolveHarnessModel(
+        llm,
+        selection.provider,
+        selection.model,
+        signal,
+        discoveredInputModalities
+      );
     } catch (error: unknown) {
       throw internalError(`unable to verify the current image model: ${errorChain(error)}`);
     }
@@ -1342,6 +1402,7 @@ export function apply(
   let legacyDefaultPreset: string | undefined;
   let conn: AgentSideConnection;
   let imagePromptEnabled = false;
+  let discoveredInputModalities: ReadonlyMap<string, readonly string[]> | undefined;
   let questionCapabilities = { form: false, answerNotes: false };
   let subagentEvents = false;
   let carrierKeyOf: ((carrier: unknown) => unknown) | undefined;
@@ -2329,7 +2390,13 @@ export function apply(
         });
     } else if (params.configId === MODEL_CONFIG_ID) {
       const selected = decodeAcpModelId(value, record.selection.current.provider);
-      return resolveHarnessModel(llm, selected.provider, selected.model)
+      return resolveHarnessModel(
+        llm,
+        selected.provider,
+        selected.model,
+        undefined,
+        discoveredInputModalities
+      )
         .then((model) => {
           const index = record.models.findIndex(
             (candidate) =>
@@ -2408,7 +2475,9 @@ export function apply(
       const model = await resolveHarnessModel(
         llm,
         initialSelection.provider,
-        initialSelection.model
+        initialSelection.model,
+        undefined,
+        catalog.discoveredInputModalities
       );
       const index = models.findIndex(
         (candidate) => candidate.provider === model.provider && candidate.id === model.id
@@ -2493,7 +2562,9 @@ export function apply(
             const model = await resolveHarnessModel(
               llm,
               restoredModel.provider,
-              restoredModel.model
+              restoredModel.model,
+              undefined,
+              catalog.discoveredInputModalities
             );
             const index = models.findIndex(
               (candidate) => candidate.provider === model.provider && candidate.id === model.id
@@ -2775,8 +2846,9 @@ export function apply(
             'answerNotes' in notes &&
             notes.answerNotes === true,
         };
-        const { models } = await loadModelCatalog();
-        imagePromptEnabled = supportsAcpImagePrompts(attachments, models);
+        const catalog = await loadModelCatalog();
+        discoveredInputModalities = catalog.discoveredInputModalities;
+        imagePromptEnabled = supportsAcpImagePrompts(attachments, catalog.models);
         return {
           protocolVersion: PROTOCOL_VERSION,
           agentInfo: {
@@ -2929,7 +3001,8 @@ export function apply(
             record.selection.assembled ?? record.selection.current,
             attachments,
             imagePromptEnabled,
-            inflight.admissionController.signal
+            inflight.admissionController.signal,
+            discoveredInputModalities
           );
           if (
             record.inflight !== inflight ||
@@ -3165,7 +3238,8 @@ export function apply(
                 record.selection.current,
                 attachments,
                 imagePromptEnabled,
-                admissionController.signal
+                admissionController.signal,
+                discoveredInputModalities
               );
           if (!inflight.cancelRequested) {
             if (ctx.agents.get(record.agent.id) !== record.agent) {
