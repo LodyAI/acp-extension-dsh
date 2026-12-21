@@ -22,7 +22,7 @@ const signal = () => {
 };
 
 await test('projects tool results built by the pinned native message constructor', async () => {
-  assert.equal(requireRuntime('@deepseek-ai/dsh-llm/package.json').version, '0.2.2-rc.5');
+  assert.equal(requireRuntime('@deepseek-ai/dsh-llm/package.json').version, '0.3.0-rc.4');
   const { createToolResultMessage } = await load('dsh-llm');
   const updates = [];
   const bridge = new ToolCallBridge({
@@ -84,14 +84,15 @@ await test(
     try {
       for (const name of [
         'dsh-llm',
-        'dsh-session',
+        'dsh-session-store',
+        'dsh-session-data-persisted',
         'dsh-session-projection',
         'dsh-system-prompt',
         'dsh-tools',
         'dsh-agent',
       ])
         await ctx.plugin((await load(name)).default).await();
-      await ctx.plugin(await load('dsh-tool-executor-native')).await();
+      await ctx.plugin(await load('dsh-tool-registry-native')).await();
       const persistence = await load('dsh-session-persistence-jsonl');
       await ctx
         .plugin(persistence.default ?? persistence, {
@@ -380,14 +381,15 @@ await test(
     try {
       for (const name of [
         'dsh-llm',
-        'dsh-session',
+        'dsh-session-store',
+        'dsh-session-data-persisted',
         'dsh-session-projection',
         'dsh-system-prompt',
         'dsh-tools',
         'dsh-agent',
       ])
         await ctx.plugin((await load(name)).default).await();
-      await ctx.plugin(await load('dsh-tool-executor-native')).await();
+      await ctx.plugin(await load('dsh-tool-registry-native')).await();
       const persistence = await load('dsh-session-persistence-jsonl');
       await ctx
         .plugin(persistence.default ?? persistence, {
