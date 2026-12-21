@@ -11,16 +11,26 @@ assert.ok(runtime, 'Set DSH_TEST_RUNTIME_ROOT to the pinned Harness node_modules
 const requireRuntime = createRequire(join(runtime, '.session-fork-test.cjs'));
 const load = (name) => import(pathToFileURL(requireRuntime.resolve(name)).href);
 const { Context } = await load('@deepseek-ai/cordis');
-const { default: SessionStore, Session, SessionId } = await load('@deepseek-ai/dsh-session');
+const { default: SessionStore, Session } = await load('@deepseek-ai/dsh-session-store');
+const { ArraySessionData } = await load('@deepseek-ai/dsh-session-data');
+const { checkSessionLog, SessionId } = await load('@deepseek-ai/dsh-session');
 const { createUserMessage } = await load('@deepseek-ai/dsh-llm');
-assert.equal(requireRuntime('@deepseek-ai/dsh-session/package.json').version, '0.2.2-rc.5');
+assert.equal(requireRuntime('@deepseek-ai/dsh-session/package.json').version, '0.3.0-rc.4');
 
 await test('adapter prefixes reconstruct native history before/after compaction and survive serialization', async () => {
   const ctx = new Context();
   const fiber = ctx.plugin(SessionStore);
   await fiber.await();
+  await ctx.plugin((await load('@deepseek-ai/dsh-session-data-persisted')).default).await();
+  const createSession = async (id, { meta, ...options } = {}) => {
+    const data = await ctx.sessionData.create(id, meta, options);
+    const session = ctx.sessions.prepare(data, { mode: 'create' });
+    ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    return session;
+  };
   try {
-    const source = ctx.sessions.create(SessionId('synthetic-parent'), { meta: { cwd: '/source' } });
+    const source = await createSession(SessionId('synthetic-parent'), { meta: { cwd: '/source' } });
     const appendTurn = (session, turn, text, replace) => {
       session.append('turn/start', { turn });
       const message = session.append(
@@ -58,7 +68,7 @@ await test('adapter prefixes reconstruct native history before/after compaction 
         forkTarget({ lody: { forkAtTurn: { version: 1, ...(target ? { turnId: target } : {}) } } })
       );
       // The actual seeded constructor used by AgentRegistry.create validates the prefix.
-      const child = ctx.sessions.create(SessionId(`child-${children.length}`), {
+      const child = await createSession(SessionId(`child-${children.length}`), {
         seed: snapshot.seed,
         inheritedEventCount: snapshot.seed.length,
         meta: {
@@ -74,12 +84,18 @@ await test('adapter prefixes reconstruct native history before/after compaction 
       );
       assert.equal(child.header.cwd, '/target');
       assert.equal(child.header.parentSession, source.id);
-      const restored = Session.fromRestore(
-        child.id,
-        JSON.parse(JSON.stringify(child.snapshotEvents())),
-        child.header,
-        child.inheritedEventCount,
-        'detached'
+      const restored = Session.fromData(
+        new ArraySessionData(
+          checkSessionLog(
+            child.id,
+            child.header,
+            JSON.parse(JSON.stringify(child.snapshotEvents())),
+            child.inheritedEventCount,
+            'restore'
+          ),
+          ctx.sessionData
+        ),
+        { mode: 'restore' }
       );
       assert.deepEqual(restored.deriveMessages(), child.deriveMessages());
     }
@@ -90,7 +106,7 @@ await test('adapter prefixes reconstruct native history before/after compaction 
     assert.throws(() => forkSnapshot(active), /unfinished turn/);
     assert.throws(() => forkSnapshot(active, 'dsh-turn:4'), /has not ended/);
     const earlier = forkSnapshot(active, 'dsh-turn:1');
-    const child = ctx.sessions.create(SessionId('active-parent-child'), {
+    const child = await createSession(SessionId('active-parent-child'), {
       seed: earlier.seed,
       inheritedEventCount: earlier.seed.length,
       meta: {

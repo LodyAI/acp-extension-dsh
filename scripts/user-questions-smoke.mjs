@@ -14,14 +14,23 @@ const requireRuntime = createRequire(join(runtime, '.user-questions-test.cjs'));
 const load = (name) => import(pathToFileURL(requireRuntime.resolve(name)).href);
 const { Context } = await load('@deepseek-ai/cordis');
 const { createScope } = await load('@deepseek-ai/dsh-scope');
-const { default: SessionStore, SessionId } = await load('@deepseek-ai/dsh-session');
+const { default: SessionStore } = await load('@deepseek-ai/dsh-session-store');
+const { SessionId } = await load('@deepseek-ai/dsh-session');
 const { UserQuestionService } = await load('@deepseek-ai/dsh-user-questions');
 const askTool = await load('@deepseek-ai/dsh-tool-ask-user');
-assert.equal(requireRuntime('@deepseek-ai/dsh-user-questions/package.json').version, '0.2.2-rc.5');
+assert.equal(requireRuntime('@deepseek-ai/dsh-user-questions/package.json').version, '0.3.0-rc.4');
 
 await test('native Harness tool → scoped waterfall → ACP → native answers and ownership failures', async () => {
   const ctx = new Context();
   await ctx.plugin(SessionStore).await();
+  await ctx.plugin((await load('@deepseek-ai/dsh-session-data-persisted')).default).await();
+  const createSession = async (id, { meta, ...options } = {}) => {
+    const data = await ctx.sessionData.create(id, meta, options);
+    const session = ctx.sessions.prepare(data, { mode: 'create' });
+    ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    return session;
+  };
   const checkpoints = new Map();
   ctx.on('session/flush', (session) =>
     checkpoints.set(session.id, structuredClone(session.snapshotEvents()))
@@ -57,7 +66,7 @@ await test('native Harness tool → scoped waterfall → ACP → native answers 
     create: async (options) => {
       const agent = {
         id: options.sessionId,
-        session: ctx.sessions.create(SessionId(options.sessionId), { meta: options.meta }),
+        session: await createSession(SessionId(options.sessionId), { meta: options.meta }),
         followup() {},
         cancel() {},
         whenIdle: async () => {},
@@ -176,7 +185,7 @@ await test('native Harness tool → scoped waterfall → ACP → native answers 
     });
     assert.equal(requests[1].sessionId, second.sessionId);
     const ordinarySession = agent.session;
-    agent.session = ctx.sessions.create(SessionId('synthetic-delegated-caller'), {
+    agent.session = await createSession(SessionId('synthetic-delegated-caller'), {
       meta: { origin: 'subagent' },
     });
     await assert.rejects(ctx.userQuestions.ask({ agent, questions }), {

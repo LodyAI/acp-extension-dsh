@@ -67,7 +67,7 @@ describe('DeepSeek Harness profile', () => {
   );
 
   it('pins the launcher, base bundle, and same-release package closure', () => {
-    expect(DEEPSEEK_HARNESS_VERSION).toBe('0.2.2-rc.5');
+    expect(DEEPSEEK_HARNESS_VERSION).toBe('0.3.0-rc.4');
     expect(DEEPSEEK_HARNESS_PROFILE_NAME).toBe('lody-acp');
     expect(DEEPSEEK_HARNESS_PROFILE_BUNDLES).toEqual(['@deepseek-ai/dsh-base']);
     expect(new Set(DEEPSEEK_HARNESS_NPX_PACKAGES).size).toBe(DEEPSEEK_HARNESS_NPX_PACKAGES.length);
@@ -76,8 +76,6 @@ describe('DeepSeek Harness profile', () => {
       expect.arrayContaining([
         '@deepseek-ai/dsh-base',
         '@deepseek-ai/dsh-official-bundles',
-        '@deepseek-ai/dsh-tool-executor-native',
-        '@deepseek-ai/dsh-tool-executor-ptc',
         '@deepseek-ai/dsh-agent-preset-registry',
         '@deepseek-ai/dsh-mcp-client',
         '@deepseek-ai/dsh-llm-pi-ai',
@@ -108,11 +106,11 @@ describe('DeepSeek Harness profile', () => {
     expect(specifiers).toHaveLength(DEEPSEEK_HARNESS_NPX_PACKAGES.length + 2);
     expect(specifiers).toEqual(
       expect.arrayContaining([
-        '@deepseek-ai/cordis@4.1.0',
-        '@deepseek-ai/cordis-plugin-group@1.1.0',
-        '@deepseek-ai/cordis-plugin-include@1.1.0',
-        '@deepseek-ai/cordis-plugin-loader@1.1.0',
-        '@deepseek-ai/cordis-plugin-timer@1.2.0',
+        '@deepseek-ai/cordis@4.2.1',
+        '@deepseek-ai/cordis-plugin-group@1.2.1',
+        '@deepseek-ai/cordis-plugin-include@1.2.1',
+        '@deepseek-ai/cordis-plugin-loader@1.2.1',
+        '@deepseek-ai/cordis-plugin-timer@1.3.1',
       ])
     );
     // No Cordis package publishes a `DEEPSEEK_HARNESS_VERSION` release, so a

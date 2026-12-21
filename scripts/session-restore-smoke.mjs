@@ -17,7 +17,7 @@ const requireRuntime = createRequire(join(runtime, '.restore-test.cjs'));
 const load = (name) => import(pathToFileURL(requireRuntime.resolve(`@deepseek-ai/${name}`)).href);
 assert.equal(
   requireRuntime('@deepseek-ai/dsh-agent-loop/package.json').version,
-  process.env.DSH_TEST_EXPECTED_RUNTIME_VERSION ?? '0.2.2-rc.5'
+  process.env.DSH_TEST_EXPECTED_RUNTIME_VERSION ?? '0.3.0-rc.4'
 );
 
 if (process.argv[2] === '--phase') {
@@ -39,12 +39,16 @@ if (process.argv[2] === '--phase') {
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
   }
+  const isCurrentRuntime = requireRuntime(
+    '@deepseek-ai/dsh-agent-loop/package.json'
+  ).version.startsWith('0.3.');
   const ctx = new Context();
   const disposers = [];
   try {
     for (const name of [
       'dsh-llm',
-      'dsh-session',
+      isCurrentRuntime ? 'dsh-session-store' : 'dsh-session',
+      ...(isCurrentRuntime ? ['dsh-session-data-persisted'] : []),
       'dsh-session-projection',
       'dsh-system-prompt',
       'dsh-tools',
@@ -52,8 +56,12 @@ if (process.argv[2] === '--phase') {
     ])
       await ctx.plugin((await load(name)).default).await();
     // Older migration fixtures predate explicit executor composition.
-    if (ctx.tools.setExecutor) {
-      await ctx.plugin(await load('dsh-tool-executor-native')).await();
+    if (isCurrentRuntime || ctx.tools.setExecutor) {
+      await ctx
+        .plugin(
+          await load(isCurrentRuntime ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native')
+        )
+        .await();
     }
     const persistence = await load('dsh-session-persistence-jsonl');
     await ctx
@@ -196,7 +204,7 @@ if (process.argv[2] === '--phase') {
                   PATH: process.env.PATH,
                   DSH_TEST_RUNTIME_ROOT: previous && phase === 'new' ? previous : runtime,
                   DSH_TEST_EXPECTED_RUNTIME_VERSION:
-                    previous && phase === 'new' ? '0.1.5-rc.2' : '0.2.2-rc.5',
+                    previous && phase === 'new' ? '0.1.5-rc.2' : '0.3.0-rc.4',
                 },
                 timeout: 60_000,
               }

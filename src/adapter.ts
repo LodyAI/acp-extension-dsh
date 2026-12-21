@@ -1242,19 +1242,16 @@ async function registerBundledPresets(
   userRoot?: string
 ): Promise<void> {
   const loader = ctx.get('loader') as { import(name: string): Promise<unknown> };
-  const yaml = (await loader.import('js-yaml')) as {
-    load(text: string, options: { schema: unknown }): unknown;
-  };
   const include = (await loader.import('@deepseek-ai/cordis-plugin-include')) as {
-    entryListSchema: unknown;
+    parseEntryYaml(text: string): unknown;
   };
   const registry = ctx.agentPresets as typeof ctx.agentPresets & {
     register(definition: { id: string; plugins: unknown[] }): Promise<() => Promise<void>>;
   };
   for (const id of ['standard', 'ptc', 'minimal', 'cordis']) {
-    const rows = yaml.load(await readFile(join(root, `${id}.yml`), 'utf8'), {
-      schema: include.entryListSchema,
-    }) as Array<{ config: { id: string; plugins: unknown[] } }>;
+    const rows = include.parseEntryYaml(await readFile(join(root, `${id}.yml`), 'utf8')) as Array<{
+      config: { id: string; plugins: unknown[] };
+    }>;
     const definition = rows[0]?.config;
     if (rows.length !== 1 || definition?.id !== id || !Array.isArray(definition.plugins)) {
       throw new Error(`Invalid bundled preset: ${id}`);
@@ -1277,12 +1274,12 @@ async function registerBundledPresets(
         continue;
       try {
         const folder = join(userRoot, directory.name);
-        const metadata = yaml.load(await readFile(join(folder, 'preset.yml'), 'utf8'), {
-          schema: include.entryListSchema,
-        }) as { name?: string; description?: string; order?: number };
-        const plugins = yaml.load(await readFile(join(folder, 'agent.cordis.yml'), 'utf8'), {
-          schema: include.entryListSchema,
-        });
+        const metadata = include.parseEntryYaml(
+          await readFile(join(folder, 'preset.yml'), 'utf8')
+        ) as { name?: string; description?: string; order?: number };
+        const plugins = include.parseEntryYaml(
+          await readFile(join(folder, 'agent.cordis.yml'), 'utf8')
+        );
         if (!Array.isArray(plugins)) throw new Error('expected a plugin list');
         // Legacy presets resolve local files/expressions beside the preset, but
         // package names through the Harness installation. Preserve both bases.
