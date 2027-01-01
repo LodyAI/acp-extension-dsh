@@ -18,6 +18,8 @@ import {
   replaySessionHistory,
   restoredContextWindow,
   restoredSelection,
+  updateContextWindow,
+  type ContextWindow,
 } from './session-history.js';
 import { ToolCallBridge, type ToolPresenter } from './tool-calls.js';
 import { HarnessUsageTracker, type HarnessTokenUsage } from './usage.js';
@@ -424,7 +426,7 @@ type SessionRecord = {
   started: boolean;
   outputTail: Promise<void>;
   permissionSyncQueued?: boolean;
-  contextWindow?: number;
+  contextWindow?: ContextWindow;
   retries?: Set<string>;
   steering?: Map<
     string,
@@ -1934,17 +1936,11 @@ export function apply(
     }
     const record = sessions.get(session.header.id);
     if (!record || record.agent.session !== session) return;
+    if (event.type === 'request/context')
+      record.contextWindow = updateContextWindow(record.contextWindow, event.data);
     if (
-      event.type === 'request/context' &&
-      typeof event.data.contextWindow === 'number' &&
-      Number.isFinite(event.data.contextWindow) &&
-      event.data.contextWindow > 0
-    )
-      record.contextWindow = event.data.contextWindow;
-    if (
-      ['request/context', 'assistant/message', 'compaction/end'].includes(event.type) &&
       record.contextWindow &&
-      record.contextWindow > 0
+      ['request/context', 'assistant/message', 'compaction/end'].includes(event.type)
     ) {
       const meter = ctx.get('tokenMeter') as
         | { measure(session: HarnessSession): { totalTokens: number } }
@@ -1957,7 +1953,7 @@ export function apply(
             update: {
               sessionUpdate: 'usage_update',
               used: Math.ceil(used),
-              size: record.contextWindow,
+              size: record.contextWindow.size,
             },
           });
       }

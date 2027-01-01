@@ -331,6 +331,12 @@ Missing historical images fail load and release the runtime; resume can still pr
 because it emits no history. Both paths rebuild usage without emitting historical
 usage increments. The next usage delta contains only new work.
 
+Load, resume and fork also recover the context window from the retained request
+history. A partial update on the same provider and model keeps the last valid
+capacity. A route change without a capacity suspends standard ACP `usage_update`
+notifications until the new route reports a valid window. Live usage and
+compaction updates use the current token meter reading.
+
 New sessions checkpoint their initial model selection. Model/reasoning changes are
 recorded and flushed even before the next prompt, so a restart preserves that choice.
 Existing logs without a selection use their last request header, or the configured

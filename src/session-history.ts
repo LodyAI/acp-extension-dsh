@@ -132,15 +132,25 @@ export function restoredSelection(events: readonly ForkEvent[]) {
   return pending ?? last;
 }
 
-/** Capacity of the latest logged request; a resumed process never re-emits it. */
-export function restoredContextWindow(
-  events: readonly ForkEvent[] | undefined
-): number | undefined {
-  for (let index = (events?.length ?? 0) - 1; index >= 0; index -= 1) {
-    const event = events?.[index];
-    if (event === undefined) continue;
-    const value = event.type === 'request/context' ? event.data.contextWindow : undefined;
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+export type ContextWindow = { provider?: string; model?: string; size: number };
+
+/** Missing capacity is reusable only while the request stays on the same route. */
+export function updateContextWindow(
+  current: ContextWindow | undefined,
+  data: Record<string, unknown>
+): ContextWindow | undefined {
+  const provider = typeof data.provider === 'string' ? data.provider : current?.provider;
+  const model = typeof data.model === 'string' ? data.model : current?.model;
+  const size = data.contextWindow;
+  if (typeof size === 'number' && Number.isFinite(size) && size > 0)
+    return { provider, model, size };
+  return current?.provider === provider && current?.model === model ? current : undefined;
+}
+
+export function restoredContextWindow(events: readonly ForkEvent[] | undefined) {
+  let current: ContextWindow | undefined;
+  for (const event of events ?? []) {
+    if (event.type === 'request/context') current = updateContextWindow(current, event.data);
   }
-  return undefined;
+  return current;
 }
