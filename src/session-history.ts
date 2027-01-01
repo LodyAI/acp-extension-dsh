@@ -131,3 +131,26 @@ export function restoredSelection(events: readonly ForkEvent[]) {
   }
   return pending ?? last;
 }
+
+export type ContextWindow = { provider?: string; model?: string; size: number };
+
+/** Missing capacity is reusable only while the request stays on the same route. */
+export function updateContextWindow(
+  current: ContextWindow | undefined,
+  data: Record<string, unknown>
+): ContextWindow | undefined {
+  const provider = typeof data.provider === 'string' ? data.provider : current?.provider;
+  const model = typeof data.model === 'string' ? data.model : current?.model;
+  const size = data.contextWindow;
+  if (typeof size === 'number' && Number.isFinite(size) && size > 0)
+    return { provider, model, size };
+  return current?.provider === provider && current?.model === model ? current : undefined;
+}
+
+export function restoredContextWindow(events: readonly ForkEvent[] | undefined) {
+  let current: ContextWindow | undefined;
+  for (const event of events ?? []) {
+    if (event.type === 'request/context') current = updateContextWindow(current, event.data);
+  }
+  return current;
+}

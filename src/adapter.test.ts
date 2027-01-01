@@ -3,6 +3,7 @@ import {
   PROTOCOL_VERSION,
   type AnyMessage,
   type SessionConfigOption,
+  type SessionNotification,
   type Stream,
 } from '@agentclientprotocol/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -189,7 +190,8 @@ describe('DeepSeek Harness ACP adapter', () => {
     >();
     const mounted = new Map<string, unknown[]>();
     const flushed = new Set<string>();
-    const updates: unknown[] = [];
+    const updates: SessionNotification[] = [];
+    let measuredTokens = 4_321;
     let flushFailure = false;
     let setupFailure = false;
     let released = 0;
@@ -308,6 +310,7 @@ describe('DeepSeek Harness ACP adapter', () => {
       },
       get: (name) => {
         if (name === 'llm') return DEFAULT_LLM_CATALOG;
+        if (name === 'tokenMeter') return { measure: () => ({ totalTokens: measuredTokens }) };
         if (name === 'attachments')
           return {
             imageLimits: { mediaTypes: ['image/png'] },
@@ -409,6 +412,20 @@ describe('DeepSeek Harness ACP adapter', () => {
       flushed,
       updates,
       events,
+      listeners,
+      setMeasuredTokens(value: number) {
+        measuredTokens = value;
+      },
+      requestContext(sessionId: string, data: Record<string, unknown>) {
+        const events = stored.get(sessionId)!.events;
+        const event = { type: 'request/context', seq: events.length, data };
+        events.push(event);
+        listeners.get('session/event')!(live.get(sessionId)!.session, event);
+      },
+      pressure: () =>
+        updates.flatMap(({ update }) =>
+          update.sessionUpdate === 'usage_update' ? [{ size: update.size, used: update.used }] : []
+        ),
       setFlushFailure() {
         flushFailure = true;
       },
@@ -793,6 +810,146 @@ describe('DeepSeek Harness ACP adapter', () => {
     );
     expect(selectValue(resumed.configOptions, 'reasoning_effort')).toBe('low');
     expect(h.updates).toEqual([]);
+  });
+
+  it('reports context usage after a resumed process restores the logged request capacity', async () => {
+    const h = await forkHarness();
+    const request = { sessionId: 'cold-source', cwd: '/source', mcpServers: [] };
+    const source = h.stored.get(request.sessionId)!;
+    source.events.push({
+      type: 'request/context',
+      seq: source.events.length,
+      data: {
+        provider: 'deepseek-official',
+        model: 'deepseek-v4-flash',
+        contextWindow: 1_000_000,
+      },
+    });
+    await h.client.resumeSession(request);
+    const agent = h.live.get(request.sessionId)!;
+    h.updates.length = 0;
+    h.listeners.get('session/event')!(agent.session, {
+      type: 'assistant/message',
+      data: {
+        turn: 3,
+        step: 1,
+        message: { content: [{ type: 'text', text: 'resumed' }] },
+        usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 5_000 },
+      },
+    });
+    await vi.waitFor(() => {
+      expect(h.updates).toContainEqual({
+        sessionId: request.sessionId,
+        update: { sessionUpdate: 'usage_update', used: 4_321, size: 1_000_000 },
+      });
+    });
+  });
+
+  it.each([
+    { provider: 'deepseek-official', model: 'unlisted' },
+    { provider: 'other', model: 'deepseek-v4-flash' },
+  ])('does not reuse a window across a switch to $provider/$model', async (route) => {
+    const h = await forkHarness();
+    const request = { sessionId: 'cold-source', cwd: '/source', mcpServers: [] };
+    const prompt = {
+      sessionId: request.sessionId,
+      prompt: [{ type: 'text' as const, text: 'go' }],
+    };
+    h.events.push({
+      seq: h.events.length,
+      type: 'request/context',
+      data: { provider: 'deepseek-official', model: 'deepseek-v4-flash', contextWindow: 1_000_000 },
+    });
+    await h.client.resumeSession(request);
+    h.requestContext(request.sessionId, route);
+    await h.client.prompt(prompt);
+    expect(h.pressure()).toEqual([]);
+
+    await h.client.closeSession({ sessionId: request.sessionId });
+    await h.client.resumeSession(request);
+    await h.client.prompt(prompt);
+    expect(h.pressure()).toEqual([]);
+    h.requestContext(request.sessionId, { ...route, contextWindow: 128_000 });
+    await h.client.prompt(prompt);
+    expect(h.pressure().at(-1)).toEqual({ size: 128_000, used: 4_321 });
+  });
+
+  it('preserves same-route capacity through partial context, load and compaction', async () => {
+    const h = await forkHarness();
+    const request = { sessionId: 'cold-source', cwd: '/source', mcpServers: [] };
+    const route = { provider: 'deepseek-official', model: 'deepseek-v4-flash' };
+    for (const contextWindow of [128_000, 256_000, undefined, 0, -1, NaN, Infinity, 'bad'])
+      h.events.push({
+        seq: h.events.length,
+        type: 'request/context',
+        data: { ...route, contextWindow },
+      });
+    await h.client.loadSession(request);
+    expect(h.pressure()).toEqual([]);
+    const agent = h.live.get(request.sessionId)!;
+    h.requestContext(request.sessionId, { ...route, systemPromptUpdate: 'in-history' });
+    h.setMeasuredTokens(4_500);
+    h.requestContext(request.sessionId, { contextWindow: 0 });
+    h.listeners.get('session/event')!(agent.session, {
+      type: 'compaction/start',
+      data: { turn: null, compactionId: 'manual' },
+    });
+    h.setMeasuredTokens(900);
+    h.listeners.get('session/event')!(agent.session, {
+      type: 'compaction/end',
+      data: { turn: null, compactionId: 'manual' },
+    });
+    h.setMeasuredTokens(925);
+    await h.client.prompt({ sessionId: request.sessionId, prompt: [{ type: 'text', text: 'go' }] });
+    expect(h.pressure()).toEqual([
+      { size: 256_000, used: 4_321 },
+      { size: 256_000, used: 4_500 },
+      { size: 256_000, used: 900 },
+      { size: 256_000, used: 925 },
+    ]);
+  });
+
+  it('waits for a valid capacity on a legacy log with no request context', async () => {
+    const h = await forkHarness();
+    const sessionId = 'cold-source';
+    await h.client.resumeSession({ sessionId, cwd: '/source', mcpServers: [] });
+    for (const contextWindow of [undefined, 0, -1, NaN, Infinity, 'bad'])
+      h.requestContext(sessionId, { contextWindow });
+    await h.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] });
+    expect(h.pressure()).toEqual([]);
+    h.setMeasuredTokens(0);
+    h.requestContext(sessionId, { provider: 'p', model: 'm', contextWindow: 64_000 });
+    h.setMeasuredTokens(101);
+    await h.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'go' }] });
+    expect(h.pressure()).toEqual([
+      { size: 64_000, used: 0 },
+      { size: 64_000, used: 101 },
+    ]);
+  });
+
+  it('uses only the forked prefix to determine the child context window', async () => {
+    const h = await forkHarness();
+    const first = {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-pro',
+      contextWindow: 128_000,
+    };
+    const last = {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-flash',
+      contextWindow: 1_000_000,
+    };
+    h.events.splice(4, 1, { seq: 4, type: 'request/context', data: first });
+    h.events.push({ seq: h.events.length, type: 'request/context', data: last });
+    const { sessionId } = await h.client.unstable_forkSession({
+      sessionId: 'cold-source',
+      cwd: '/target',
+      mcpServers: [],
+      _meta: { lody: { forkAtTurn: { version: 1, turnId: 'dsh-turn:1' } } },
+    });
+    expect(h.pressure()).toEqual([]);
+    await h.client.prompt({ sessionId, prompt: [{ type: 'text', text: 'continue' }] });
+    expect(h.pressure()).toEqual([{ size: 128_000, used: 4_321 }]);
   });
 
   it('forks cold native histories at exact Core turns, preserving prefixes and target configuration', async () => {
