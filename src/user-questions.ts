@@ -158,7 +158,7 @@ export class UserQuestionBridge {
         message:
           fields.length === 1 ? (fields[0]?.description ?? 'Input requested') : 'Input requested',
         requestedSchema: { type: 'object', properties },
-        _meta: meta({ autoResolveAfterSeconds: null }),
+        _meta: meta(),
       });
     } catch (cause) {
       throw failure(
